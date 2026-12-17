@@ -3,7 +3,7 @@
 每日資金流向報告：台股／港股／美股／中概股
 ------------------------------------------------
 資料來源（皆為免費公開資料）：
-  台股上市：證交所 T86 三大法人買賣超、BFI82U 三大法人金額、STOCK_DAY_ALL 收盤價
+  台股上市：證交所 T86 三大法人買賣超、BFI82U 三大法人金額、MI_INDEX 收盤價
   台股上櫃：櫃買中心 三大法人買賣明細、上櫃收盤行情
   港股：港交所 滬深港通每日成交統計（南向買入/賣出、十大成交股）
   美股、中概股：Yahoo Finance 日線（以 CLV × 成交金額 估算淨流入）
@@ -94,6 +94,52 @@ def fidx(fields, *keys):
 TW_POLITE = 3.0  # 證交所限速：每次請求間隔秒數
 
 
+def tw_twse_prices(d: dt.date):
+    """上市收盤價與漲跌幅 {code: (close, chg%)}。
+    主來源 MI_INDEX（每日收盤行情）；STOCK_DAY_ALL 的 rwd 版不吃 date 參數且常回非 JSON，只當備援。"""
+    ds = d.strftime("%Y%m%d")
+    out = {}
+    j = get("https://www.twse.com.tw/rwd/zh/afterTrading/MI_INDEX",
+            {"date": ds, "type": "ALLBUT0999", "response": "json"})
+    time.sleep(TW_POLITE)
+    tabs = []
+    if j and j.get("stat") == "OK":
+        tabs = list(j.get("tables") or [])
+        for k in range(1, 10):  # 舊格式 fields9/data9
+            if j.get(f"fields{k}"):
+                tabs.append({"fields": j[f"fields{k}"], "data": j.get(f"data{k}") or []})
+    for t in tabs:
+        f = t.get("fields") or []
+        pc, pcl = fidx(f, "證券代號"), fidx(f, "收盤價")
+        if pc is None or pcl is None or not t.get("data"):
+            continue
+        psg, pch = fidx(f, "漲跌(+/-)"), fidx(f, "漲跌價差")
+        for r in t["data"]:
+            c = num(r[pcl])
+            if not c:
+                continue
+            ch = num(r[pch]) if pch is not None else None
+            if ch is not None and psg is not None:
+                sg = re.sub(r"<[^>]+>", "", str(r[psg])).strip()
+                ch = -abs(ch) if sg == "-" else abs(ch)
+            out[str(r[pc]).strip()] = (c, ch / (c - ch) * 100 if ch is not None and c - ch else None)
+        if out:
+            return out
+    p = get("https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY_ALL",
+            {"date": ds, "response": "json"})
+    time.sleep(TW_POLITE)
+    if p and p.get("data") and p.get("date", ds) == ds:
+        pf = p["fields"]
+        pc, pcl, pch = fidx(pf, "證券代號"), fidx(pf, "收盤價"), fidx(pf, "漲跌價差")
+        for r in p["data"]:
+            c = num(r[pcl]); ch = num(r[pch]) if pch is not None else None
+            if c:
+                out[str(r[pc]).strip()] = (c, ch / (c - ch) * 100 if ch is not None and c - ch else None)
+    if not out:
+        log(f"  ! 上市收盤價無法取得 {ds}，上市個股將無金額")
+    return out
+
+
 def tw_twse(d: dt.date):
     """上市：個股三大法人（股數）+ 收盤價 + 大盤金額"""
     ds = d.strftime("%Y%m%d")
@@ -116,19 +162,11 @@ def tw_twse(d: dt.date):
                           dealer=num(r[idl]) or 0, total=num(r[itot]) or 0)
 
     # 收盤價
-    p = get("https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY_ALL",
-            {"date": ds, "response": "json"})
-    time.sleep(TW_POLITE)
-    if p and p.get("data"):
-        pf = p["fields"]
-        pc, pcl, pch = fidx(pf, "證券代號"), fidx(pf, "收盤價"), fidx(pf, "漲跌價差")
-        for r in p["data"]:
-            code = str(r[pc]).strip()
-            if code in rows:
-                c = num(r[pcl]); ch = num(r[pch]) if pch is not None else None
-                rows[code]["close"] = c
-                if c and ch is not None and c - ch:
-                    rows[code]["chg"] = ch / (c - ch) * 100
+    for code, (c, chg) in tw_twse_prices(d).items():
+        if code in rows:
+            rows[code]["close"] = c
+            if chg is not None:
+                rows[code]["chg"] = chg
     # 大盤金額（官方）
     b = get("https://www.twse.com.tw/rwd/zh/fund/BFI82U",
             {"type": "day", "dayDate": ds, "weekDate": ds, "monthDate": ds, "response": "json"})
@@ -232,6 +270,29 @@ def load_tw(ds):
     return out
 
 
+def tw_repair_prices(files):
+    """舊檔若上市個股缺收盤價（早期 STOCK_DAY_ALL 失效所致），補抓價格並重算金額。"""
+    for ds in files:
+        rows = load_tw(ds)
+        if not any(r["mkt"] == "上市" for r in rows) or any(r["mkt"] == "上市" and r.get("close") for r in rows):
+            continue
+        d = dt.datetime.strptime(ds, "%Y%m%d").date()
+        log(f"  補上市收盤價 {d}")
+        px = tw_twse_prices(d)
+        if not px:
+            continue
+        for r in rows:
+            if r["mkt"] == "上市" and r["code"] in px:
+                r["close"], r["chg"] = px[r["code"]]
+                for k in ("foreign", "trust", "dealer", "total"):
+                    r[k + "_amt"] = (r[k] or 0) * r["close"]
+        with open(DATA / "tw" / f"{ds}.csv", "w", newline="", encoding="utf-8") as fp:
+            w = csv.DictWriter(fp, TW_COLS, extrasaction="ignore")
+            w.writeheader()
+            for r in rows:
+                w.writerow({k: ("" if r.get(k) is None else r.get(k)) for k in TW_COLS})
+
+
 # ============================================================ 港股通
 HK_BASE = "https://www.hkex.com.hk/{lang}/csm/DailyStat/data_tab_daily_{ds}{s}.js"
 
@@ -287,6 +348,7 @@ def hk_fetch_day(d):
                     except Exception:
                         pass
                 b, s_ = num(v[3]) or 0, num(v[4]) or 0
+                name = str(name).strip()
                 st = res["stocks"].setdefault(code, {"code": code, "name": name, "buy": 0, "sell": 0,
                                                      "ch": []})
                 st["buy"] += b; st["sell"] += s_; st["ch"].append("滬" if "SSE" in mk else "深")
@@ -299,7 +361,7 @@ def hk_fetch_day(d):
                         name = ztop[j]["td"][0][2]
                     except Exception:
                         pass
-                res["nb"].append({"code": v[1], "name": name, "turnover": num(v[3]) or 0,
+                res["nb"].append({"code": v[1], "name": str(name).strip(), "turnover": num(v[3]) or 0,
                                   "ch": "滬股通" if "SSE" in mk else "深股通"})
     if not ok:
         return None
@@ -499,7 +561,7 @@ def rank_table(rows, key, unit_fn, title, sub=None, n=20, extra=None):
     h = [f'<h4>{e(title)}</h4><table class="rk"><tbody>']
     for i, r in enumerate(rows[:n], 1):
         ex = extra(r) if extra else ""
-        h.append(f'<tr><td class="n">{i}</td><td class="nm"><b>{e(r.get("name",""))}</b>'
+        h.append(f'<tr><td class="n">{i}</td><td class="nm"><b>{e(str(r.get("name", "")).strip())}</b>'
                  f'<small>{e(r.get("code") or r.get("t",""))}{ex}</small>{bar(r[key], vmax)}</td>'
                  f'<td class="v" style="color:{col(r[key])}">{unit_fn(r[key])}</td></tr>')
     h.append("</tbody></table>")
@@ -526,6 +588,193 @@ def card(label, v, fmt, sub=""):
             f'{fmt(v)}</strong><small>{sub}</small></div>')
 
 
+# ============================================================ 判讀（依計算結果自動產生文字）
+def judge(lines, title="判讀"):
+    lines = [x for x in lines if x]
+    if not lines:
+        return ""
+    return (f'<div class="jd"><b>{e(title)}</b><ul>'
+            + "".join(f"<li>{x}</li>" for x in lines) + "</ul></div>")
+
+
+def hl(v, txt):
+    return f'<span style="color:{col(v)}">{txt}</span>'
+
+
+def sign_streak(vals):
+    """尾端連續同號天數（正＝連買／流入，負＝連賣／流出）"""
+    vals = [v for v in vals if v is not None]
+    if not vals or not vals[-1]:
+        return 0
+    sg = 1 if vals[-1] > 0 else -1
+    n = 0
+    for v in reversed(vals):
+        if v * sg > 0:
+            n += 1
+        else:
+            break
+    return n * sg
+
+
+def scale_word(v, hist):
+    """今日絕對值相對近 20 日平均絕對值"""
+    xs = [abs(x) for x in hist if x is not None]
+    if v is None or not xs or not sum(xs):
+        return ""
+    r = abs(v) / (sum(xs) / len(xs))
+    if r >= 2:
+        return f"，規模為近 {len(xs)} 日平均的 {r:.1f} 倍（明顯放大）"
+    if r < 0.1:
+        return f"，規模不到近 {len(xs)} 日平均的一成（金額很小，方向參考性低）"
+    if r <= 0.5:
+        return f"，規模僅近 {len(xs)} 日平均的 {r:.1f} 倍（偏小）"
+    return f"，規模約近 {len(xs)} 日平均的 {r:.1f} 倍"
+
+
+def streak_word(n, pos="買超", neg="賣超"):
+    if abs(n) < 2:
+        return ""
+    return f"，已連續 {abs(n)} 日{pos if n > 0 else neg}"
+
+
+def tw_judge(today_s, hist, rows):
+    if not today_s:
+        return []
+    L = []
+    yi = lambda v: fmt_yi(v) + " 億"
+    for k, nm in (("foreign", "外資"), ("trust", "投信"), ("dealer", "自營商")):
+        v = today_s.get(k)
+        if v is None:
+            continue
+        seq = [r.get(k) for r in hist]
+        cum = sum(x or 0 for x in seq)
+        L.append(f"{nm}（上市）{hl(v, ('買超' if v > 0 else '賣超') + ' ' + yi(v))}"
+                 f"{streak_word(sign_streak(seq))}{scale_word(v, seq)}；"
+                 f"近 {len(seq)} 日累計 {hl(cum, yi(cum))}。")
+    f, t = today_s.get("foreign"), today_s.get("trust")
+    if f and t:
+        if (f > 0) != (t > 0):
+            L.append(f"土洋對作：外資{'買' if f > 0 else '賣'}、投信{'買' if t > 0 else '賣'}，方向分歧，大盤籌碼偏多空拉鋸。")
+        else:
+            L.append(f"外資與投信同步{hl(f, '買超' if f > 0 else '賣超')}，法人方向一致，籌碼{'偏多' if f > 0 else '偏空'}。")
+    of, ot = today_s.get("otc_foreign"), today_s.get("otc_trust")
+    if of is not None and f is not None and of and f:
+        L.append(f"上櫃外資{hl(of, '買超' if of > 0 else '賣超')} {yi(of)}"
+                 + ("，與上市同向。" if (of > 0) == (f > 0) else "，與上市方向相反（資金在大小型股間輪動）。"))
+    if rows:
+        for k, nm in (("foreign_amt", "外資"), ("trust_amt", "投信")):
+            xs = [r for r in rows if r.get(k)]
+            if not xs:
+                continue
+            b, s_ = max(xs, key=lambda r: r[k]), min(xs, key=lambda r: r[k])
+            L.append(f"{nm}最大買超 <b>{e(b['name'])}</b> {hl(b[k], yi(b[k]))}、"
+                     f"最大賣超 <b>{e(s_['name'])}</b> {hl(s_[k], yi(s_[k]))}。")
+        miss = sum(1 for r in rows if not r.get("close"))
+        if miss > len(rows) * 0.2:
+            L.append(f"⚠ 有 {miss} 檔缺收盤價、無法計算金額，個股排行可能不完整。")
+    return L
+
+
+def hk_judge(res, hist):
+    if not res:
+        return []
+    L = []
+    v = res["sb_net"]
+    seq = [r.get("sb_net") for r in hist]
+    cum = sum(x or 0 for x in seq)
+    L.append(f"南向{hl(v, ('淨買入' if v > 0 else '淨賣出') + f' {v / 100:+,.1f} 億港元')}"
+             f"{streak_word(sign_streak(seq), '淨買入', '淨賣出')}{scale_word(v, seq)}；"
+             f"近 {len(seq)} 日累計 {hl(cum, f'{cum / 100:+,.1f} 億')}。")
+    if res["sb_sell"]:
+        r = res["sb_buy"] / res["sb_sell"]
+        L.append(f"買賣比 {r:.2f}（&gt;1 買盤較多）" + ("，內地資金明顯偏多。" if r >= 1.15 else
+                                                    "，內地資金明顯偏空。" if r <= 0.87 else "，多空大致均衡。"))
+    ch = res.get("channels") or {}
+    if len(ch) == 2:
+        a, b = [ch[k] for k in sorted(ch)]  # SSE, SZSE
+        L.append(f"滬港通 {hl(a, f'{a / 100:+,.1f} 億')}、深港通 {hl(b, f'{b / 100:+,.1f} 億')}"
+                 + ("，兩通道同向。" if (a > 0) == (b > 0) else "，兩通道方向分歧。"))
+    st = list(res["stocks"].values())
+    if st:
+        b, s_ = max(st, key=lambda x: x["net"]), min(st, key=lambda x: x["net"])
+        b, s_ = dict(b, name=str(b["name"]).strip()), dict(s_, name=str(s_["name"]).strip())
+        nb = sum(1 for x in st if x["net"] > 0)
+        L.append(f"十大成交股 {len(st)} 檔中 {nb} 檔淨買入；最大淨買 <b>{e(b['name'])}</b> "
+                 f"{hl(b['net'], f'{b['net'] / 1e8:+,.2f} 億')}，最大淨賣 <b>{e(s_['name'])}</b> "
+                 f"{hl(s_['net'], f'{s_['net'] / 1e8:+,.2f} 億')}。")
+    return L
+
+
+DEFENSIVE = {"XLP", "XLU", "XLV", "XLRE"}
+
+
+def us_tags(r):
+    t = []
+    if r.get("mfi") is not None:
+        if r["mfi"] >= 80:
+            t.append("MFI過熱")
+        elif r["mfi"] <= 20:
+            t.append("MFI過冷")
+    if r.get("vr") and r["vr"] >= 1.5:
+        t.append("放量")
+    if r.get("chg") is not None and r.get("f1") is not None:
+        if r["chg"] > 0 and r["f1"] < 0:
+            t.append("價漲資金出")
+        elif r["chg"] < 0 and r["f1"] > 0:
+            t.append("價跌資金進")
+    return t
+
+
+def names(xs, n=5, key=None):
+    xs = xs[:n]
+    return "、".join(f"{e(r['name'])}({e(r['t'])})" + (f" {key(r)}" if key else "") for r in xs) or "無"
+
+
+def us_judge(items, kind):
+    if not items:
+        return []
+    L = []
+    usd = lambda v: f"{v / 1e6:+,.0f} M"
+    n_in = sum(1 for r in items if r["f1"] > 0)
+    tot, tot5 = sum(r["f1"] for r in items), sum(r["f5"] for r in items)
+    L.append(f"{len(items)} 檔中 {n_in} 檔今日估算淨流入（廣度 {n_in / len(items):.0%}）；"
+             f"合計 {hl(tot, usd(tot))}，近 5 日合計 {hl(tot5, usd(tot5))}。")
+    srt = sorted(items, key=lambda r: -r["f1"])
+    L.append(f"流入最多：{names([r for r in srt if r['f1'] > 0], 3, lambda r: usd(r['f1']))}；"
+             f"流出最多：{names([r for r in reversed(srt) if r['f1'] < 0], 3, lambda r: usd(r['f1']))}。")
+    if kind == "sector":
+        d = sum(r["f1"] for r in items if r["t"] in DEFENSIVE)
+        c = sum(r["f1"] for r in items if r["t"] not in DEFENSIVE)
+        L.append(f"防禦型類股（必需消費／公用／醫療／不動產）{hl(d, usd(d))}、景氣循環型 {hl(c, usd(c))}："
+                 + ("資金偏向風險資產（risk-on）。" if c > 0 > d or (c > 0 and c > d) else
+                    "資金轉向防禦（risk-off）。" if d > c else "方向不明。"))
+    if kind == "broad":
+        m = {r["t"]: r for r in items}
+        risk = [m[k]["f1"] for k in ("SPY", "QQQ", "IWM", "HYG") if k in m]
+        safe = [m[k]["f1"] for k in ("TLT", "GLD") if k in m]
+        if risk and safe:
+            rs, sf = sum(risk), sum(safe)
+            L.append(f"風險資產（SPY/QQQ/IWM/HYG）{hl(rs, usd(rs))}、避險資產（TLT/GLD）{hl(sf, usd(sf))}："
+                     + ("偏 risk-on。" if rs > 0 and sf <= 0 else "偏 risk-off。" if rs <= 0 and sf > 0 else
+                        "兩者同向，訊號不明確。"))
+    cp = sum(1 for r in items if r["cmf"] > 0)
+    L.append(f"CMF(20) &gt; 0 有 {cp}/{len(items)} 檔，" + ("中期資金面偏流入。" if cp >= len(items) * 0.6 else
+                                                          "中期資金面偏流出。" if cp <= len(items) * 0.4 else "中期資金面中性。"))
+    hot = sorted([r for r in items if r["mfi"] >= 80], key=lambda r: -r["mfi"])
+    cold = sorted([r for r in items if r["mfi"] <= 20], key=lambda r: r["mfi"])
+    if hot or cold:
+        L.append(f"MFI 過熱（≥80，留意回檔）：{names(hot, 6, lambda r: f'{r['mfi']:.0f}')}；"
+                 f"過冷（≤20，留意反彈）：{names(cold, 6, lambda r: f'{r['mfi']:.0f}')}。")
+    vol = sorted([r for r in items if r.get("vr") and r["vr"] >= 1.5], key=lambda r: -r["vr"])
+    if vol:
+        L.append(f"放量（量比≥1.5）：{names(vol, 6, lambda r: f'{r['vr']:.1f}倍 ' + ('流入' if r['f1'] > 0 else '流出'))}。")
+    div = [r for r in items if "價漲資金出" in us_tags(r) or "價跌資金進" in us_tags(r)]
+    if div:
+        L.append(f"價量背離：{names(sorted(div, key=lambda r: -abs(r['f1'])), 5, lambda r: '價漲資金出' if r['chg'] > 0 else '價跌資金進')}"
+                 "（收盤位置與漲跌方向不一致，訊號較弱）。")
+    return L
+
+
 def tw_section(twd, rows, summ_hist):
     if not rows:
         return '<p class="muted">台股資料尚未公布或休市。</p>', None
@@ -537,8 +786,10 @@ def tw_section(twd, rows, summ_hist):
     h.append(card("自營商（上市）", today_s.get("dealer"), lambda v: fmt_yi(v) + " 億"))
     h.append(card("外資（上櫃）", today_s.get("otc_foreign"), lambda v: fmt_yi(v) + " 億", "估算"))
     h.append(card("投信（上櫃）", today_s.get("otc_trust"), lambda v: fmt_yi(v) + " 億", "估算"))
+    h.append(card("自營商（上櫃）", today_s.get("otc_dealer"), lambda v: fmt_yi(v) + " 億", "估算"))
     h.append(card("三大法人合計（上市）", today_s.get("total"), lambda v: fmt_yi(v) + " 億"))
     h.append("</div>")
+    h.append(judge(tw_judge(today_s, summ_hist, rows), "台股判讀"))
 
     def ex(r):
         c = r.get("chg")
@@ -607,6 +858,7 @@ def hk_section(hkd, res, hist):
         nm = "滬港通南向" if "SSE" in k else "深港通南向"
         h.append(card(nm, v * 1e6, lambda x: f"{x / 1e8:+,.1f} 億"))
     h.append("</div>")
+    h.append(judge(hk_judge(res, hist), "港股通判讀"))
     st = sorted(res["stocks"].values(), key=lambda s: -s["net"])
     hk = lambda v: f"{v / 1e8:+,.2f} 億"
     exf = lambda s: f' · 買 {s["buy"] / 1e8:,.1f} / 賣 {s["sell"] / 1e8:,.1f} 億 · {"＋".join(s["ch"])}'
@@ -630,8 +882,11 @@ def us_block(items, title, top=15, show_all=False):
     if not items:
         return f'<p class="muted">{e(title)}：無資料</p>'
     usd = lambda v: f"{v / 1e6:+,.0f} M"
-    exf = lambda r: (f' · ${r["close"]:,.2f} {pct(r["chg"])} · CMF {r["cmf"]:+.2f} · MFI {r["mfi"]:.0f}'
-                     + (f' · 量比 {r["vr"]:.1f}' if r.get("vr") else ""))
+    exf = lambda r: (f' · ${r["close"]:,.2f} {pct(r["chg"])} · 5日 {pct(r.get("chg5"), 1)}'
+                     f' · CMF {r["cmf"]:+.2f} · MFI {r["mfi"]:.0f}'
+                     + (f' · 量比 {r["vr"]:.1f}' if r.get("vr") else "")
+                     + (f' · 20日累計 {usd(r["f20"])}' if r.get("f20") else "")
+                     + "".join(f' <em class="tg">{t}</em>' for t in us_tags(r)))
     if show_all:
         s = sorted(items, key=lambda r: -r["f1"])
         return (rank_table(s, "f1", usd, title + "｜今日估算淨流入（美元）", n=len(s), extra=exf)
@@ -676,6 +931,9 @@ table{width:100%;border-collapse:collapse}td{padding:5px 4px;border-bottom:1px s
 .dbar i{position:absolute;top:2px;bottom:2px;border-radius:2px}
 .muted,.note{color:var(--mut);font-size:12.5px}
 footer{color:var(--mut);font-size:12px;margin:24px 0}
+.jd{background:var(--bg);border-left:4px solid var(--acc);border-radius:8px;padding:8px 12px;margin:8px 0 12px;font-size:14px}
+.jd b{color:var(--acc)}.jd ul{margin:4px 0 0;padding-left:18px}.jd li{margin:3px 0}
+.tg{font-style:normal;font-size:10.5px;padding:0 5px;border-radius:4px;border:1px solid var(--line);margin-left:2px}
 .demo{background:#FFF4CC;color:#7A5B00;border:1px solid #E8C860;border-radius:10px;padding:10px;margin:10px 0;font-weight:600}
 """
 
@@ -713,6 +971,12 @@ def render(ctx):
         H.append(card("中概 ADR+ETF 合計", sum(r["f1"] for r in cn), lambda v: f"{v / 1e6:+,.0f} M",
                       "估算淨流入（美元）"))
     H.append("</div>")
+    first = lambda xs: xs[0] if xs else ""
+    ov = [first(tw_judge(ts, ctx.get("tw_hist", []), None)) and "台股：" + first(tw_judge(ts, ctx.get("tw_hist", []), None)),
+          hk and "港股：" + first(hk_judge(hk, ctx.get("hk_hist", []))),
+          sec and "美股類股：" + us_judge(sec, "sector")[2],
+          cn and "中概：" + first(us_judge(cn, "cn"))]
+    H.append(judge(ov, "今日重點判讀"))
     H.append(trend(ctx.get("tw_hist", []), "foreign", lambda v: fmt_yi(v, 0) + " 億",
                    "台股外資（上市）近 20 日"))
     H.append("</section>")
@@ -723,6 +987,10 @@ def render(ctx):
     H.append(ctx.get("tw_html", ""))
     H.append(ctx.get("tw_streak_html", ""))
     H.append(trend(ctx.get("tw_hist", []), "trust", lambda v: fmt_yi(v, 0) + " 億", "投信（上市）近 20 日"))
+    H.append('<details><summary>自營商／三大法人合計 近 20 日</summary>'
+             + trend(ctx.get("tw_hist", []), "dealer", lambda v: fmt_yi(v, 0) + " 億", "自營商（上市）近 20 日")
+             + trend(ctx.get("tw_hist", []), "total", lambda v: fmt_yi(v, 0) + " 億", "三大法人合計（上市）近 20 日")
+             + "</details>")
     H.append("</section>")
 
     # 港股
@@ -733,14 +1001,19 @@ def render(ctx):
     ud = (us.get("sector") or [{}])[0].get("date", "—") if us.get("sector") else "—"
     H.append(f'<section id="us"><h2>美股｜估算資金流向</h2><div class="dt">資料日 {ud}（美東）'
              f'｜美股無官方資金流向數據，以量價估算</div>')
+    H.append(judge(us_judge(us.get("sector", []), "sector"), "類股判讀"))
     H.append(us_block(us.get("sector", []), "11 大類股 ETF", show_all=True))
-    H.append('<details><summary>大盤／主題 ETF</summary>' + us_block(us.get("broad", []), "大盤主題", show_all=True)
+    H.append('<details><summary>大盤／主題 ETF</summary>'
+             + judge(us_judge(us.get("broad", []), "broad"), "大盤／避險判讀") + us_block(us.get("broad", []), "大盤主題", show_all=True)
              + "</details>")
+    H.append(judge(us_judge(us.get("stock", []), "stock"), "權值股判讀"))
     H.append(us_block(us.get("stock", []), "大型權值股"))
     H.append("</section>")
 
     # 中概
     H.append('<section id="cn"><h2>中概股｜ADR 與中國 ETF</h2><div class="dt">美國掛牌中概股（港股中概見港股通南向）</div>')
+    H.append(judge(["中國 ETF：" + x for x in us_judge(us.get("cn_etf", []), "cn")[:2]]
+                   + ["中概 ADR：" + x for x in us_judge(us.get("cn_adr", []), "cn")], "中概判讀"))
     H.append(us_block(us.get("cn_etf", []), "中國相關 ETF", show_all=True))
     H.append(us_block(us.get("cn_adr", []), "中概 ADR", top=12))
     H.append("</section>")
@@ -815,7 +1088,7 @@ def demo_ctx():
     tw_html, _ = tw_section(dt.date(2026, 9, 24), rows, hist)
     return dict(demo=True, title_date="範例", tw_date="2026-09-24", tw_today=tw_today, tw_hist=hist,
                 tw_html=tw_html, tw_streak_html="", hk=hk, hk_date="2026-09-24",
-                hk_html=hk_section(None, hk, hkhist), us=us)
+                hk_html=hk_section(None, hk, hkhist), hk_hist=hkhist, us=us)
 
 
 # ============================================================ main
@@ -863,11 +1136,12 @@ def main():
     hk_hist = read_summary(DATA / "hk_summary.csv")
     tw_html, tw_today = tw_section(twd, tw[0] if tw else None, tw_hist)
     files = sorted(p.stem for p in (DATA / "tw").glob("*.csv")) if (DATA / "tw").exists() else []
+    tw_repair_prices(files[-10:])  # 連續天數／累計只用最近 10 檔
     ctx = dict(title_date=f"{today:%Y-%m-%d}",
                tw_date=f"{twd:%Y-%m-%d}" if twd else None, tw_today=tw_today, tw_hist=tw_hist,
                tw_html=tw_html, tw_streak_html=tw_streaks(files) if len(files) >= 2 else "",
                hk=hk, hk_date=f"{hkd:%Y-%m-%d}" if hkd else None,
-               hk_html=hk_section(hkd, hk, hk_hist), us=us)
+               hk_html=hk_section(hkd, hk, hk_hist), hk_hist=hk_hist, us=us)
     page = render(ctx)
     (DOCS / "archive").mkdir(parents=True, exist_ok=True)
     (DOCS / "index.html").write_text(page, encoding="utf-8")
